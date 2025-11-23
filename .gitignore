@@ -21,9 +21,16 @@ sdist/
 var/
 wheels/
 *.egg-info/
+*.trt
+*.bak 
+*.data
+*.onnx
 .installed.cfg
 *.egg
 MANIFEST
+*.jpg
+
+*.mp4
 
 # PyInstaller
 #  Usually these files are written by a python script from a template
