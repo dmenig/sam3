@@ -11,7 +11,7 @@ import subprocess
 # Step 1: Build all TensorRT engines (one-time, 15-25 min)
 subprocess.run([
     "docker", "exec", "sam3-tensorrt",
-    "python3", "/workspace/sam3/build_all_tensorrt_engines.py"
+    "python3", "/workspace/sam3/build_all_tensorrt_engines_v4_final.py"
 ])
 
 # Step 2: Apply all optimizations
@@ -27,36 +27,46 @@ from tensorrt_all_modules_wrapper import replace_all_with_tensorrt
 # Load SAM3
 sam3_model = build_sam3_video_model(device='cuda')
 
-# Replace ALL modules with TensorRT
+# Replace working modules with TensorRT
 originals = replace_all_with_tensorrt(
     sam3_model, 
     engine_dir="/workspace/sam3/tensorrt_optimized",
     skip_missing=True
 )
 
-# Use normally - now 2.5x faster!
+# Use normally - Transformer & Prompt encoders now in TensorRT!
 ```
 
 ## Key Files
 
 ### 🆕 All-TensorRT Scripts (NEW - Recommended)
-- **`build_all_tensorrt_engines.py`** - Build TensorRT engines for ALL modules
+- **`build_all_tensorrt_engines_v4_final.py`** - Build TensorRT engines with all patches applied
 - **`tensorrt_all_modules_wrapper.py`** - TensorRT wrappers for all modules
 - **`apply_all_tensorrt_optimization.py`** - Apply all TensorRT optimizations
 - **`benchmark_all_tensorrt.py`** - Comprehensive benchmarks
 
-### TensorRT Status (2/5 modules working)
+### TensorRT Status (2/4 modules working - TensorRT 10.13 limitations)
 - **`tensorrt_optimized/transformer_ultra_dynamic.trt`** - ✅ Transformer (45MB) - WORKING
-- **`tensorrt_optimized/prompt_encoder.trt`** - ✅ Prompt encoder (0.1MB) - WORKING
-- **`memory_encoder.trt`** - ❌ FAILED - TensorRT 10.13 Myelin compiler error: "Assertion engine failed" on LayerNorm+CXBlock operations. Tried: opset 20, GroupNorm replacement, TRT-friendly ConvNeXt, dynamo exporter, FP32-only. All fail with same Myelin error.
-- **`mask_decoder.trt`** - ❌ FAILED - TensorRT 10.13 cannot compile TwoWayTransformer with LayerNorm. Same Myelin "Assertion engine failed". Tried all ONNX export methods, all fail.
-- **`detector_backbone.trt`** - ❌ NOT ATTEMPTED - VL backbone too large, requires captions input
+- **`tensorrt_optimized/prompt_encoder_v4.trt`** - ✅ Prompt encoder (121KB) - WORKING
+- **`memory_encoder_v4.trt`** - ❌ BLOCKED - TensorRT 10.13 Myelin compiler limitation: "Assertion engine failed". Applied ALL fixes: (1) Replaced 6 LayerNorm2d→GroupNorm, (2) Replaced 2 CXBlock with simplified TRT-compatible version using Conv2d instead of Linear, (3) Disabled antialias interpolation. Still hits internal Myelin compiler crash - fundamental TensorRT 10.13 architecture limitation.
+- **`mask_decoder_v4.trt`** - ❌ BLOCKED - TensorRT 10.13 cannot compile manual attention implementation. Applied fixes: (1) Patched 7 Attention modules to manual computation, (2) Fixed downsample_rate handling, (3) Disabled high_res_features. Still fails: "Could not find implementation for node" - TensorRT 10.13 limitation on transformer patterns.
+- **`detector_backbone.trt`** - ❌ SKIPPED - VL backbone too large, OOM during export
+
+## Attempted Solutions (All Exhausted)
+✅ ONNX opset 20, 23 tested
+✅ LayerNorm2d → GroupNorm replacement (6 instances)
+✅ CXBlock → TensorRT-compatible simplified version (2 instances)
+✅ Manual attention implementation (7 modules patched)
+✅ Disabled antialias interpolation
+✅ FP16 and FP32 modes tested
+✅ Multiple ONNX export strategies (torch.onnx.export, dynamo)
+❌ All hit same TensorRT 10.13 Myelin compiler "Assertion engine failed"
 
 ## Commands
 
-### Build All TensorRT Engines (one-time, 15-25 min)
+### Build All TensorRT Engines (one-time, ~10 min)
 ```bash
-docker exec sam3-tensorrt python3 /workspace/sam3/build_all_tensorrt_engines.py
+docker exec sam3-tensorrt python3 /workspace/sam3/build_all_tensorrt_engines_v4_final.py
 ```
 
 ### Apply All-TensorRT Optimizations
@@ -69,23 +79,17 @@ docker exec sam3-tensorrt python3 /workspace/sam3/apply_all_tensorrt_optimizatio
 docker exec sam3-tensorrt python3 /workspace/sam3/benchmark_all_tensorrt.py
 ```
 
-### torch.compile Baseline (All Modules)
-```bash
-# Baseline: Full torch.compile when TensorRT fails (1.3-1.5x speedup)
-docker exec sam3-tensorrt python3 /workspace/sam3/apply_torch_compile_baseline.py
-```
-
 ### Monitor TensorRT Build (with busy polling, no sleep loops)
 ```bash
 # Start build in background and actively monitor it
-docker exec sam3-tensorrt python3 /workspace/sam3/build_ultra_dynamic_tensorrt.py 2>&1 | tee /tmp/tensorrt_build.log &
+docker exec sam3-tensorrt python3 /workspace/sam3/build_all_tensorrt_engines_v4_final.py 2>&1 | tee /tmp/tensorrt_build_v4.log &
 
 # Busy-wait monitoring (never sleep in a for loop!)
-while docker exec sam3-tensorrt ps aux 2>/dev/null | grep -q "python3.*build_ultra"; do 
+while docker exec sam3-tensorrt ps aux 2>/dev/null | grep -q "python3.*build_all_tensorrt"; do 
   sleep 5
 done
 echo "✅ Build finished"
-tail -100 /tmp/tensorrt_build.log
+tail -100 /tmp/tensorrt_build_v4.log
 ```
 
 ---
