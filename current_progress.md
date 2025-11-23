@@ -2,7 +2,7 @@
 
 
 ## Quick Start - Use Optimized SAM3
-We use the tensorrt container "sam3-tensorrt" already running for everything. 
+We use the tensorrt container "sam3-tensorrt" already running for everything. You're not in the container, you're outside of it.
 
 ```bash
 docker exec sam3-tensorrt python3 /workspace/sam3/build_all_tensorrt_engines_v4_final.py
@@ -84,4 +84,4 @@ You need to account for dynamic shapes without fixing the shapes to a fixed size
 You can replace sam3 original code as long as the inputs and outputs won't change and the logic either whatsoever, for implementation and compatibility purposes.
 Use latest torch 2.9.
 Use latest version of everything. Layernorm is hard to deal with but it's supposed to be optimizeable with tensorrt and latest version of everything. Look online for how to do it. Don't abandon or fallback.
-Available workspace for tensorrt optimization should be the largest one we can use automatically on the machine we're using, and computed programmatically.
+Available workspace for tensorrt optimization should be the largest one we can use on the machine we're using. It should be computed by the optimization script.
