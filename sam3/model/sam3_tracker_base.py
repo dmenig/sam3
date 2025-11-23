@@ -768,7 +768,7 @@ class Sam3TrackerBase(torch.nn.Module):
         else:
             # directly add no-mem embedding (instead of using the transformer encoder)
             pix_feat_with_mem = current_vision_feats[-1] + self.no_mem_embed
-            pix_feat_with_mem = pix_feat_with_mem.permute(1, 2, 0).view(B, C, H, W)
+            pix_feat_with_mem = pix_feat_with_mem.permute(1, 2, 0).reshape(B, C, H, W)
             return pix_feat_with_mem
 
             # Use a dummy token on the first grame (to avoid emtpy memory input to tranformer encoder)
@@ -791,7 +791,7 @@ class Sam3TrackerBase(torch.nn.Module):
             num_obj_ptr_tokens=num_obj_ptr_tokens,
         )
         # reshape the output (HW)BC => BCHW
-        pix_feat_with_mem = encoder_out["memory"].permute(1, 2, 0).view(B, C, H, W)
+        pix_feat_with_mem = encoder_out["memory"].permute(1, 2, 0).reshape(B, C, H, W)
         return pix_feat_with_mem
 
     def _encode_new_memory(

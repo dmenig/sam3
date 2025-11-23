@@ -283,12 +283,24 @@ class RoPEAttention(Attention):
             compute_axial_cis, dim=self.internal_dim // self.num_heads, theta=rope_theta
         )
         device = torch.device("cuda") if torch.cuda.is_available() else None
-        self.freqs_cis = self.compute_cis(
+        
+        # Compute initial frequencies
+        # compute_axial_cis returns (real, imag) tuple
+        freqs_cis_real, freqs_cis_imag = self.compute_cis(
             end_x=feat_sizes[0], end_y=feat_sizes[1], device=device
         )
-        if self.use_rope_real:
-            self.freqs_cis_real = self.freqs_cis.real
-            self.freqs_cis_imag = self.freqs_cis.imag
+        
+        # Register as buffers so they're saved with the model and moved to correct device
+        self.register_buffer("freqs_cis_real", freqs_cis_real)
+        self.register_buffer("freqs_cis_imag", freqs_cis_imag)
+        
+        # Keep freqs_cis for backward compatibility (used in non-TensorRT mode)
+        # Reconstruct as complex if needed
+        if not use_rope_real:
+            self.freqs_cis = torch.complex(freqs_cis_real, freqs_cis_imag)
+        else:
+            self.freqs_cis = None  # Not needed in real mode
+        
         self.rope_k_repeat = rope_k_repeat
 
     def forward(
@@ -304,30 +316,61 @@ class RoPEAttention(Attention):
         k = self._separate_heads(k, self.num_heads)
         v = self._separate_heads(v, self.num_heads)
 
-        # Apply rotary position encoding
-        w = h = math.sqrt(q.shape[-2])
-        if self.freqs_cis.shape[0] != q.shape[-2]:
-            self.freqs_cis = self.compute_cis(end_x=w, end_y=h, device=q.device)
-            self.freqs_cis_real = self.freqs_cis.real
-            self.freqs_cis_imag = self.freqs_cis.imag
-        if q.shape[-2] != k.shape[-2]:
-            assert self.rope_k_repeat
+        # Apply rotary position encoding with dynamic shape support
+        # Simple slicing approach: slice the pre-computed large buffer based on actual sequence length
+        # This works in TensorRT because slicing with tensor shapes is supported
+        
+        q_seq_len = q.shape[-2]  # This becomes a symbolic dimension in ONNX
+        k_seq_len = k.shape[-2]
+        
+        # Slice frequencies based on sequence length
+        # In TensorRT tracing, q.shape[-2] is a symbolic dimension, so this creates a dynamic Slice op
+        freqs_real = self.freqs_cis_real[:q_seq_len]
+        freqs_imag = self.freqs_cis_imag[:q_seq_len]
+        
+        # Handle k frequencies
+        num_k_rope = k_seq_len - num_k_exclude_rope
+        
+        # Always compute k frequencies separately to avoid conditional logic in TensorRT
+        # This avoids problems with control flow on symbolic dimensions
+        freqs_cis_real_k = self.freqs_cis_real[:num_k_rope]
+        freqs_cis_imag_k = self.freqs_cis_imag[:num_k_rope]
+        
+        # For complex mode, we'll also prepare freqs_cis_k
+        freqs_cis_k = None
+        if not self.use_rope_real:
+            if hasattr(self, 'freqs_cis') and self.freqs_cis is not None:
+                freqs_cis_k = self.freqs_cis[:num_k_rope]
 
-        num_k_rope = k.size(-2) - num_k_exclude_rope
         if self.use_rope_real:
+            # Apply RoPE using real number representation (TensorRT compatible)
             q, k[:, :, :num_k_rope] = apply_rotary_enc_real(
                 q,
                 k[:, :, :num_k_rope],
-                freqs_cis_real=self.freqs_cis_real,
-                freqs_cis_imag=self.freqs_cis_imag,
-                repeat_freqs_k=self.rope_k_repeat,
+                freqs_cis_real=freqs_real,
+                freqs_cis_imag=freqs_imag,
+                repeat_freqs_k=False,  # Don't use repeat optimization
+                freqs_cis_real_k=freqs_cis_real_k,
+                freqs_cis_imag_k=freqs_cis_imag_k,
             )
         else:
+            # Complex number version (for regular PyTorch, not TensorRT)
+            # Reconstruct complex tensor if needed
+            if not hasattr(self, 'freqs_cis') or self.freqs_cis is None:
+                # Create complex freqs from real/imag buffers
+                freqs_cis = torch.complex(freqs_real, freqs_imag)
+                if freqs_cis_real_k is not None:
+                    freqs_cis_k = torch.complex(freqs_cis_real_k, freqs_cis_imag_k)
+            else:
+                freqs_cis = self.freqs_cis[:q_seq_len]
+                # freqs_cis_k already computed above
+                    
             q, k[:, :, :num_k_rope] = apply_rotary_enc(
                 q,
                 k[:, :, :num_k_rope],
-                self.freqs_cis,
-                repeat_freqs_k=self.rope_k_repeat,
+                freqs_cis,
+                repeat_freqs_k=False,
+                freqs_cis_k=freqs_cis_k,
             )
 
         dropout_p = self.dropout_p if self.training else 0.0
