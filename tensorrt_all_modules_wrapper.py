@@ -348,17 +348,20 @@ class TensorRTMaskDecoder(TensorRTEngine):
 
 
 # ============================================================================
-# 5. Detector Backbone
+# 5. Vision Backbone (Detector)
 # ============================================================================
 
-class TensorRTDetectorBackbone(TensorRTEngine):
-    """TensorRT wrapper for Detector Backbone"""
+class TensorRTVisionBackbone(TensorRTEngine):
+    """
+    TensorRT wrapper for SAM3 Vision Backbone (Sam3DualViTDetNeck).
+    Replaces sam3_model.detector.backbone.vision_backbone
+    """
     
     def __init__(self, engine_path: str = None):
         if engine_path is None:
             engine_path = "/workspace/sam3/tensorrt_optimized/detector_backbone.trt"
-        super().__init__(engine_path, "Detector Backbone")
-    
+        super().__init__(engine_path, "Vision Backbone")
+        
     def __call__(self, x: torch.Tensor):
         """
         Execute TensorRT inference
@@ -367,7 +370,10 @@ class TensorRTDetectorBackbone(TensorRTEngine):
             x: [B, 3, H, W] - input image
         
         Returns:
-            output: Tensor or dict/list of tensors (depends on backbone)
+            sam3_out: List[Tensor] (4 levels)
+            sam3_pos: List[Tensor] (4 levels)
+            sam2_out: List[Tensor] (4 levels) or None
+            sam2_pos: List[Tensor] (4 levels) or None
         """
         # Ensure float32 and contiguous
         x = x.float().contiguous()
@@ -375,22 +381,46 @@ class TensorRTDetectorBackbone(TensorRTEngine):
         # Set input shape
         self.context.set_input_shape('image', x.shape)
         
-        # Get output shape
-        output_shape = tuple(self.context.get_tensor_shape('output'))
+        # Determine if we have SAM2 outputs based on engine bindings
+        # We assume bindings are named: 
+        # sam3_out_0..3, sam3_pos_0..3, sam2_out_0..3, sam2_pos_0..3
+        # If sam2 outputs are not in bindings, we return None for them.
         
-        # Allocate output
-        output = torch.zeros(output_shape, dtype=torch.float32, device='cuda')
+        binding_names = [self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors)]
+        has_sam2 = 'sam2_out_0' in binding_names
         
+        outputs = {}
+        
+        # Helper to setup output bindings
+        def setup_outputs(prefix, count=4):
+            res = []
+            for i in range(count):
+                name = f"{prefix}_{i}"
+                if name not in binding_names:
+                    continue
+                shape = tuple(self.context.get_tensor_shape(name))
+                tensor = torch.zeros(shape, dtype=torch.float32, device='cuda')
+                outputs[name] = tensor
+                res.append(tensor)
+            return res
+
+        sam3_out = setup_outputs('sam3_out')
+        sam3_pos = setup_outputs('sam3_pos')
+        
+        sam2_out = None
+        sam2_pos = None
+        if has_sam2:
+            sam2_out = setup_outputs('sam2_out')
+            sam2_pos = setup_outputs('sam2_pos')
+            
         # Set bindings
-        self.set_bindings(
-            inputs={'image': x},
-            outputs={'output': output}
-        )
+        inputs = {'image': x}
+        self.set_bindings(inputs, outputs)
         
         # Execute
         self.execute()
         
-        return output
+        return sam3_out, sam3_pos, sam2_out, sam2_pos
     
     def forward(self, x: torch.Tensor):
         """Forward pass compatible with nn.Module"""
@@ -440,7 +470,7 @@ def replace_all_with_tensorrt(
     
     # 2. Memory Encoder
     try:
-        engine_path = f"{engine_dir}/memory_encoder.trt"
+        engine_path = f"{engine_dir}/memory_encoder_v4.trt"
         if os.path.exists(engine_path):
             originals['memory_encoder'] = tracker.maskmem_backbone
             tracker.maskmem_backbone = TensorRTMemoryEncoder(engine_path)
@@ -454,7 +484,7 @@ def replace_all_with_tensorrt(
     
     # 3. Prompt Encoder
     try:
-        engine_path = f"{engine_dir}/prompt_encoder.trt"
+        engine_path = f"{engine_dir}/prompt_encoder_v4.trt"
         if os.path.exists(engine_path):
             originals['prompt_encoder'] = tracker.sam_prompt_encoder
             tracker.sam_prompt_encoder = TensorRTPromptEncoder(engine_path)
@@ -468,7 +498,7 @@ def replace_all_with_tensorrt(
     
     # 4. Mask Decoder
     try:
-        engine_path = f"{engine_dir}/mask_decoder.trt"
+        engine_path = f"{engine_dir}/mask_decoder_v4.trt"
         if os.path.exists(engine_path):
             originals['mask_decoder'] = tracker.sam_mask_decoder
             tracker.sam_mask_decoder = TensorRTMaskDecoder(engine_path)
@@ -480,20 +510,24 @@ def replace_all_with_tensorrt(
         if not skip_missing:
             raise
     
-    # 5. Detector Backbone
+    # 5. Vision Backbone (Detector)
     try:
         if hasattr(sam3_model, 'detector') and hasattr(sam3_model.detector, 'backbone'):
-            engine_path = f"{engine_dir}/detector_backbone.trt"
-            if os.path.exists(engine_path):
-                originals['detector_backbone'] = sam3_model.detector.backbone
-                sam3_model.detector.backbone = TensorRTDetectorBackbone(engine_path)
-                print("✅ Detector Backbone → TensorRT")
+            # The backbone is SAM3VLBackbone. We want to replace its .vision_backbone
+            if hasattr(sam3_model.detector.backbone, 'vision_backbone'):
+                engine_path = f"{engine_dir}/detector_backbone.trt"
+                if os.path.exists(engine_path):
+                    originals['vision_backbone'] = sam3_model.detector.backbone.vision_backbone
+                    sam3_model.detector.backbone.vision_backbone = TensorRTVisionBackbone(engine_path)
+                    print("✅ Vision Backbone → TensorRT")
+                else:
+                    print("⚠️  Vision Backbone: Engine not found, using PyTorch")
             else:
-                print("⚠️  Detector Backbone: Engine not found, using PyTorch")
+                print("ℹ️  Vision Backbone: Structure mismatch (no .vision_backbone)")
         else:
-            print("ℹ️  Detector Backbone: Not present in this model")
+            print("ℹ️  Vision Backbone: Not present in this model")
     except Exception as e:
-        print(f"❌ Detector Backbone: Failed to load - {e}")
+        print(f"❌ Vision Backbone: Failed to load - {e}")
         if not skip_missing:
             raise
     

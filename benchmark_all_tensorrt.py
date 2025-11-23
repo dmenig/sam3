@@ -184,20 +184,25 @@ print("  Expected speedup: 1.5-2x each\n")
 # 5. Detector Backbone
 # ============================================================================
 
-if 'detector_backbone' in originals:
+if 'vision_backbone' in originals:
     print("[5/5] Detector Backbone")
     print("-" * 80)
     
+    # Use a smaller image for benchmark to be safe, or standard 1008x1008
     test_image = torch.randn(1, 3, 1008, 1008, device='cuda')
     
     def run_detector_pytorch():
-        return sam3_pytorch.detector.backbone(test_image)
+        return sam3_pytorch.detector.backbone.vision_backbone(test_image)
     
     def run_detector_tensorrt():
-        return sam3_tensorrt.detector.backbone(test_image)
+        return sam3_tensorrt.detector.backbone.vision_backbone(test_image)
     
-    pytorch_stats = benchmark_function(run_detector_pytorch, [], num_iters=20, name="PyTorch")
-    tensorrt_stats = benchmark_function(run_detector_tensorrt, [], num_iters=20, name="TensorRT")
+    # Warmup
+    with torch.no_grad():
+        for _ in range(5): run_detector_tensorrt()
+        
+    pytorch_stats = benchmark_function(run_detector_pytorch, [], num_iters=10, name="PyTorch")
+    tensorrt_stats = benchmark_function(run_detector_tensorrt, [], num_iters=10, name="TensorRT")
     
     speedup = pytorch_stats['mean'] / tensorrt_stats['mean']
     

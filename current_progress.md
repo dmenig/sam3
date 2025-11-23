@@ -44,22 +44,21 @@ originals = replace_all_with_tensorrt(
 - **`apply_all_tensorrt_optimization.py`** - Apply all TensorRT optimizations
 - **`benchmark_all_tensorrt.py`** - Comprehensive benchmarks
 
-### TensorRT Status (4/5 modules working - All optimizable modules DONE!)
-- **`tensorrt_optimized/transformer_ultra_dynamic.trt`** - ✅ Transformer (45MB) - WORKING
-- **`tensorrt_optimized/prompt_encoder_v4.trt`** - ✅ Prompt encoder (600KB) - WORKING (Rebuilt with dynamic shapes)
-- **`tensorrt_optimized/memory_encoder_v4.trt`** - ✅ Memory Encoder (3.8MB) - WORKING (Fixed Myelin crash via clean process isolation)
-- **`tensorrt_optimized/mask_decoder_v4.trt`** - ✅ Mask Decoder (10MB) - WORKING (Fixed attention & graph export via clean process isolation)
-- **`detector_backbone.trt`** - ❌ SKIPPED - VL backbone too large, OOM during export
+### TensorRT Status (4/5 modules working)
+- **`tensorrt_optimized/transformer_ultra_dynamic.trt`** - ✅ Transformer (44.3 MB) - WORKING
+- **`tensorrt_optimized/prompt_encoder_v4.trt`** - ✅ Prompt encoder (0.1 MB) - WORKING
+- **`tensorrt_optimized/memory_encoder_v4.trt`** - ✅ Memory Encoder (3.6 MB) - WORKING
+- **`tensorrt_optimized/mask_decoder_v4.trt`** - ✅ Mask Decoder (9.5 MB) - WORKING
+- **`detector_backbone.trt`** - ❌ FAILED - `aten::view_as_complex` not supported in ONNX export (tried opset 17/18)
 
 ## Attempted Solutions
-✅ ONNX opset 14, 16, 17, 18, 20 tested
-✅ LayerNorm2d → TensorRTLayerNorm (Permute+LN+Permute) replacement
-✅ CXBlock → TensorRTCompatibleCXBlock (Conv2d 1x1) replacement
-✅ Removed dynamic Resize from ONNX graph (handled in runtime wrapper)
-✅ Manual attention implementation
-✅ Disabled antialias interpolation
-✅ FP16 and FP32 modes tested
 ✅ **Process Isolation:** Extracting weights and building engines in a clean, separate process resolved environment corruption/Myelin crashes.
+✅ **Dynamic RoPE Patching:** Implemented runtime patching for ViT RoPE to handle dynamic shapes.
+✅ **Memory Management:** Aggressive garbage collection and model deletion before backbone export to avoid OOM.
+✅ **ONNX Opsets:** Tested 14, 16, 17, 18, 20.
+✅ **LayerNorm2d → TensorRTLayerNorm** (Permute+LN+Permute) replacement.
+✅ **CXBlock → TensorRTCompatibleCXBlock** (Conv2d 1x1) replacement.
+✅ **Manual Attention:** Fixed attention implementation to handle downsample rates.
 
 ## Commands
 
@@ -81,14 +80,14 @@ docker exec sam3-tensorrt python3 /workspace/sam3/benchmark_all_tensorrt.py
 ### Monitor TensorRT Build (with busy polling, no sleep loops)
 ```bash
 # Start build in background and actively monitor it
-docker exec sam3-tensorrt python3 /workspace/sam3/build_all_tensorrt_engines_v4_final.py 2>&1 | tee /tmp/tensorrt_build_v4.log &
+docker exec sam3-tensorrt python3 /workspace/sam3/build_all_tensorrt_engines_v4_final.py 2>&1 | tee /tmp/tensorrt_build_v5.log &
 
 # Busy-wait monitoring (never sleep in a for loop!)
 while docker exec sam3-tensorrt ps aux 2>/dev/null | grep -q "python3.*build_all_tensorrt"; do 
   sleep 5
 done
 echo "✅ Build finished"
-tail -100 /tmp/tensorrt_build_v4.log
+tail -100 /tmp/tensorrt_build_v5.log
 ```
 ---
 We want all optimizable layers in tensorrt. DON‹'t stop until all modules are in tensorrt. Never sleep in a for loop. use the polling command.

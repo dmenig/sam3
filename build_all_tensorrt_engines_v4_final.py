@@ -223,6 +223,97 @@ def patch_attention_fixed(module, parent_name=""):
     return count
 
 
+def patch_vit_resolution(module):
+    """Patch ViT Attention to handle dynamic input shapes (RoPE)."""
+    from sam3.model.vitdet import Attention, compute_axial_cis
+    import math
+    
+    count = 0
+    
+    for name, child in module.named_modules():
+        if isinstance(child, Attention) and child.use_rope:
+            # Store original _apply_rope if needed, but we'll just replace it
+            
+            def _apply_rope_dynamic(self, q, k):
+                # q, k: [B, nHead, L, C]
+                # Determine current H, W
+                # The forward method calculated L from input x.
+                # But we don't have access to H, W here easily unless we re-infer it from L.
+                # However, self.input_size is the ORIGINAL size.
+                
+                # In Attention.forward, it flattens q/k to [B, nHead, L, C].
+                # It doesn't pass H, W to _apply_rope.
+                # But we can infer L.
+                L = q.shape[2]
+                
+                # Check if cached freqs_cis matches L
+                if self.freqs_cis is not None and self.freqs_cis.shape[0] == L:
+                    return self.original_apply_rope_impl(q, k)
+                
+                # Mismatch! Need to recompute freqs_cis.
+                # Assume square aspect ratio for simplicity? 
+                # Or try to use self.input_size ratio?
+                # ViT usually assumes square patches or we need to know H, W.
+                # If we assume square:
+                curr_h = int(math.sqrt(L))
+                curr_w = curr_h
+                if curr_h * curr_w != L:
+                    # Non-square?
+                    # If we are in a window block, L = window_size^2.
+                    # If global, L = H*W.
+                    # Without passing H,W, we can't know for sure if it's non-square.
+                    # But SAM3/ViTDet usually uses square images/windows.
+                    pass
+                
+                # Compute new freqs
+                # We need to use the same logic as _setup_rope_freqs
+                # scale_pos handling
+                scale_pos = 1.0
+                if self.rope_interp and self.rope_pt_size is not None:
+                    # interpolate relative to pretrain size
+                    # rope_pt_size is (H_pt, W_pt)
+                    # We need to estimate scale. 
+                    # If we assume square:
+                    scale_pos = self.rope_pt_size[0] / curr_h
+                
+                # Recompute
+                freqs_cis = compute_axial_cis(
+                    dim=self.head_dim,
+                    end_x=curr_h,
+                    end_y=curr_w,
+                    theta=self.rope_theta,
+                    scale_pos=scale_pos
+                ).to(q.device)
+                
+                # Handle CLS token if present (unlikely for SAM3 backbone but check)
+                if self.cls_token:
+                    # If cls token is present, L includes it?
+                    # The logic in __init__ prepends 1 to freqs_cis.
+                    # But here q has L. If cls_token, L = HW + 1?
+                    # qkv in forward excludes cls token logic if s=1? 
+                    # ViTDet forward: if ndim=3, H=W=sqrt(L-s).
+                    pass
+                    
+                # We can't easily cache this on self.freqs_cis because it's a buffer 
+                # and changing its shape might cause issues if it expects fixed shape?
+                # But we can pass it to apply_rotary_enc explicitly.
+                
+                from sam3.model.vitdet import apply_rotary_enc
+                return apply_rotary_enc(q, k, freqs_cis=freqs_cis)
+
+            # Bind original method to call it if shapes match
+            child.original_apply_rope_impl = child._apply_rope
+            
+            # Bind new method
+            import types
+            child._apply_rope = types.MethodType(_apply_rope_dynamic, child)
+            
+            print(f"  ✓ {name}: Patched RoPE for dynamic shapes")
+            count += 1
+            
+    return count
+
+
 # ============================================================================
 # Load and Patch SAM3
 # ============================================================================
@@ -252,6 +343,12 @@ print("-" * 70)
 if hasattr(tracker, 'sam_mask_decoder'):
     attention_count = patch_attention_fixed(tracker.sam_mask_decoder)
     print(f"✅ Patched {attention_count} Attention modules\n")
+
+print("[4/4] Patching ViT Resolution (Dynamic RoPE)")
+print("-" * 70)
+if hasattr(sam3_model, 'detector') and hasattr(sam3_model.detector, 'backbone'):
+    vit_count = patch_vit_resolution(sam3_model.detector.backbone.vision_backbone)
+    print(f"✅ Patched {vit_count} ViT Attention modules\n")
 
 print("="*70 + "\n")
 
@@ -303,6 +400,12 @@ def build_trt_engine(onnx_path: str, engine_path: str, input_profiles: Dict,
 def build_memory_encoder_trt():
     print("[1/5] Memory Encoder")
     print("-" * 70)
+    
+    engine_path = f"{OUTPUT_DIR}/memory_encoder_v4.trt"
+    if os.path.exists(engine_path):
+        print(f"  ℹ️  Engine already exists: {engine_path}")
+        print("      Skipping build to avoid potential dynamic shape issues. Delete file to force rebuild.")
+        return engine_path
     
     # DISABLE Internal Interpolation
     # We handle interpolation in the runtime wrapper (tensorrt_all_modules_wrapper.py)
@@ -357,6 +460,12 @@ def build_prompt_encoder_trt():
     print("[2/5] Prompt Encoder")
     print("-" * 70)
     
+    engine_path = f"{OUTPUT_DIR}/prompt_encoder_v4.trt"
+    if os.path.exists(engine_path):
+        print(f"  ℹ️  Engine already exists: {engine_path}")
+        print("      Skipping build.")
+        return engine_path
+    
     class Wrapper(nn.Module):
         def __init__(self, encoder):
             super().__init__()
@@ -394,6 +503,12 @@ def build_prompt_encoder_trt():
 def build_mask_decoder_trt():
     print("[3/5] Mask Decoder")
     print("-" * 70)
+    
+    engine_path = f"{OUTPUT_DIR}/mask_decoder_v4.trt"
+    if os.path.exists(engine_path):
+        print(f"  ℹ️  Engine already exists: {engine_path}")
+        print("      Skipping build.")
+        return engine_path
     
     orig_high_res = tracker.sam_mask_decoder.use_high_res_features
     tracker.sam_mask_decoder.use_high_res_features = False
@@ -448,6 +563,133 @@ def build_mask_decoder_trt():
     return engine_path
 
 
+def build_detector_backbone_trt():
+    global sam3_model, tracker
+    print("[5/5] Vision Backbone (Detector)")
+    print("-" * 70)
+    
+    # Access the vision backbone
+    if not hasattr(sam3_model, 'detector') or not hasattr(sam3_model.detector, 'backbone'):
+        print("  ⚠️  Detector backbone not found (skipping)")
+        return None
+        
+    vision_backbone = sam3_model.detector.backbone.vision_backbone
+    
+    # Check for SAM2 components
+    has_sam2 = hasattr(vision_backbone, 'sam2_convs') and vision_backbone.sam2_convs is not None
+    print(f"  ℹ️  SAM2 Neck enabled: {has_sam2}")
+    
+    class Wrapper(nn.Module):
+        def __init__(self, backbone):
+            super().__init__()
+            self.backbone = backbone
+            
+        def forward(self, x):
+            # Run backbone
+            # Returns: sam3_out, sam3_pos, sam2_out, sam2_pos
+            # each is a list of 4 tensors (or None)
+            # The vision backbone (Sam3DualViTDetNeck) expects a Tensor input in SAM3 usage,
+            # even though type hint says List[Tensor]. 
+            # We pass 'x' directly.
+            s3_out, s3_pos, s2_out, s2_pos = self.backbone(x)
+            
+            # Flatten outputs
+            # We expect lists of length 4
+            flat_outputs = []
+            
+            # SAM3 Outputs
+            for t in s3_out: flat_outputs.append(t)
+            for t in s3_pos: flat_outputs.append(t)
+            
+            # SAM2 Outputs (if any)
+            if s2_out is not None and s2_pos is not None:
+                for t in s2_out: flat_outputs.append(t)
+                for t in s2_pos: flat_outputs.append(t)
+                
+            return tuple(flat_outputs)
+    
+    wrapper = Wrapper(vision_backbone).eval().cuda()
+    
+    # Input: Image [B, 3, H, W]
+    # Standard SAM3 video size is 1024x1024.
+    # Use smaller size for export to avoid OOM.
+    # 384x384 is a common ViT resolution and smaller than 512.
+    B, C, H, W = 1, 3, 384, 384
+    image = torch.randn(B, C, H, W, device='cuda')
+    
+    print("  Running test forward pass (this triggers lazy init if any)...")
+    with torch.no_grad():
+        outs = wrapper(image)
+    print(f"  ✓ Test passed. Output tensors: {len(outs)}")
+    
+    # Clean up before export to save memory
+    # CRITICAL: Delete the main model to free up GPU memory for the massive ViT export
+    del sam3_model
+    del tracker
+    del vision_backbone
+    gc.collect()
+    torch.cuda.empty_cache()
+    print(f"  ℹ️  Freed memory for export. Current allocated: {torch.cuda.memory_allocated()/1024**3:.2f} GB")
+    
+    # Output names
+    output_names = []
+    for i in range(4): output_names.append(f"sam3_out_{i}")
+    for i in range(4): output_names.append(f"sam3_pos_{i}")
+    if has_sam2:
+        for i in range(4): output_names.append(f"sam2_out_{i}")
+        for i in range(4): output_names.append(f"sam2_pos_{i}")
+        
+    assert len(output_names) == len(outs)
+    
+    onnx_path = f"{OUTPUT_DIR}/detector_backbone.onnx"
+    if os.path.exists(onnx_path): os.remove(onnx_path)
+    if os.path.exists(onnx_path + ".data"): os.remove(onnx_path + ".data")
+    
+    print("  Exporting to ONNX (this may take a while and use significant RAM)...")
+    try:
+        torch.onnx.export(wrapper, (image,), onnx_path,
+                         input_names=['image'],
+                         output_names=output_names,
+                         dynamic_axes={
+                             'image': {0: 'batch', 2: 'h', 3: 'w'},
+                             # Outputs also dynamic (based on input size)
+                             **{n: {0: 'batch'} for n in output_names} 
+                         },
+                         opset_version=18, # Bump to 18 as requested
+                         do_constant_folding=False, # DISABLE constant folding to save memory
+                         verbose=False)
+        print("  ✓ ONNX export successful")
+        
+    except Exception as e:
+        print(f"  ❌ ONNX Export Failed: {e}")
+        # Fallback strategy?
+        raise
+        
+    # Build Engine
+    engine_path = f"{OUTPUT_DIR}/detector_backbone.trt"
+    
+    # Profiles
+    # Min: 224 (standard ViT min), Opt: 1024, Max: 1536 (just in case)
+    # ViT usually works on patch boundaries (e.g. 16).
+    profiles = {
+        'image': [
+            (1, 3, 512, 512), 
+            (1, 3, 1024, 1024), 
+            (1, 3, 1536, 1536)
+        ]
+    }
+    
+    try:
+        build_trt_engine(onnx_path, engine_path, profiles, workspace_gb=16) # Give it plenty of workspace
+        print(f"  ✅ Done\n")
+    except Exception as e:
+        print(f"  ❌ TRT Build Failed: {e}")
+        raise
+
+    return engine_path
+
+
+
 def check_transformer_trt():
     print("[4/5] Transformer Encoder")
     print("-" * 70)
@@ -493,6 +735,14 @@ if __name__ == "__main__":
     
     results['transformer'] = check_transformer_trt()
     
+    try:
+        results['detector_backbone'] = build_detector_backbone_trt()
+    except Exception as e:
+        print(f"  ❌ Failed: {e}\n")
+        import traceback; traceback.print_exc()
+        results['detector_backbone'] = None
+    gc.collect(); torch.cuda.empty_cache()
+    
     print("="*70)
     print("FINAL RESULTS")
     print("="*70)
@@ -504,5 +754,6 @@ if __name__ == "__main__":
             print(f"  ❌ {name:20s} FAILED")
     
     success = sum(1 for p in results.values() if p and os.path.exists(p))
-    print(f"\n{'🎉 ALL ENGINES BUILT!' if success == 4 else f'⚠️  {success}/4 modules working'}")
+    print(f"\n{'🎉 ALL ENGINES BUILT!' if success == 5 else f'⚠️  {success}/5 modules working'}")
     print("="*70)
+

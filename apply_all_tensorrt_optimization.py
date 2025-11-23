@@ -34,6 +34,7 @@ required_engines = [
     "memory_encoder.trt",
     "mask_decoder.trt",
     "prompt_encoder.trt",
+    "detector_backbone.trt",
 ]
 
 print("Checking for TensorRT engines...")
