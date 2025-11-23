@@ -48,13 +48,43 @@ class TensorRTLayerNorm(nn.Module):
     """
     def __init__(self, num_channels: int, eps: float = 1e-6):
         super().__init__()
-        self.norm = nn.LayerNorm(num_channels, eps=eps)
+        self.norm = ManualLayerNorm(num_channels, eps=eps) # Use manual LN
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (N, C, H, W)
         x = x.permute(0, 2, 3, 1) # (N, H, W, C)
         x = self.norm(x)
         x = x.permute(0, 3, 1, 2) # (N, C, H, W)
+        return x
+
+
+class ManualLayerNorm(nn.Module):
+    """
+    Manual LayerNorm implementation using basic math operations.
+    This avoids standard ONNX 'LayerNormalization' op which triggers 
+    Myelin BF16 kernel issues on SM75 (Turing) with Opset 18.
+    """
+    def __init__(self, normalized_shape, eps=1e-6):
+        super().__init__()
+        if isinstance(normalized_shape, int):
+            normalized_shape = (normalized_shape,)
+        self.normalized_shape = tuple(normalized_shape)
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(normalized_shape))
+        self.bias = nn.Parameter(torch.zeros(normalized_shape))
+    
+    def forward(self, x):
+        # dims to reduce: last len(normalized_shape) dims
+        dims = tuple(range(len(x.shape) - len(self.normalized_shape), len(x.shape)))
+        
+        mu = x.mean(dim=dims, keepdim=True)
+        var = x.var(dim=dims, keepdim=True, unbiased=False)
+        x = (x - mu) / torch.sqrt(var + self.eps)
+        
+        if self.weight is not None:
+            x = x * self.weight
+        if self.bias is not None:
+            x = x + self.bias
         return x
 
 
@@ -98,6 +128,31 @@ class TensorRTCompatibleCXBlock(nn.Module):
             
         x = input + x
         return x
+
+
+def replace_layernorm_recursive(module, parent_name=""):
+    """Replace standard nn.LayerNorm with ManualLayerNorm."""
+    count = 0
+    for name, child in list(module.named_children()):
+        full_name = f"{parent_name}.{name}" if parent_name else name
+        
+        if isinstance(child, nn.LayerNorm):
+            # Create replacement
+            new_norm = ManualLayerNorm(child.normalized_shape, child.eps)
+            
+            # Copy weights
+            with torch.no_grad():
+                if child.weight is not None:
+                    new_norm.weight.copy_(child.weight)
+                if child.bias is not None:
+                    new_norm.bias.copy_(child.bias)
+            
+            setattr(module, name, new_norm)
+            print(f"  ✓ {full_name}: nn.LayerNorm → ManualLayerNorm")
+            count += 1
+        else:
+            count += replace_layernorm_recursive(child, full_name)
+    return count
 
 
 def replace_layernorm2d_recursive(module, parent_name=""):
@@ -236,47 +291,44 @@ def patch_vit_resolution(module):
             
             def _apply_rope_dynamic(self, q, k):
                 # q, k: [B, nHead, L, C]
-                # Determine current H, W
-                # The forward method calculated L from input x.
-                # But we don't have access to H, W here easily unless we re-infer it from L.
-                # However, self.input_size is the ORIGINAL size.
                 
-                # In Attention.forward, it flattens q/k to [B, nHead, L, C].
-                # It doesn't pass H, W to _apply_rope.
-                # But we can infer L.
-                L = q.shape[2]
-                
-                # Check if cached freqs_cis matches L
-                if self.freqs_cis is not None and self.freqs_cis.shape[0] == L:
-                    return self.original_apply_rope_impl(q, k)
-                
-                # Mismatch! Need to recompute freqs_cis.
-                # Assume square aspect ratio for simplicity? 
-                # Or try to use self.input_size ratio?
-                # ViT usually assumes square patches or we need to know H, W.
-                # If we assume square:
-                curr_h = int(math.sqrt(L))
-                curr_w = curr_h
-                if curr_h * curr_w != L:
-                    # Non-square?
-                    # If we are in a window block, L = window_size^2.
-                    # If global, L = H*W.
-                    # Without passing H,W, we can't know for sure if it's non-square.
-                    # But SAM3/ViTDet usually uses square images/windows.
+                # Check for ONNX export context
+                is_onnx = False
+                try:
+                    import torch.onnx
+                    if torch.onnx.is_in_onnx_export():
+                        is_onnx = True
+                except:
                     pass
+
+                s = 1 if self.cls_token else 0
+
+                if is_onnx:
+                    # Use symbolic shape for ONNX export
+                    from torch.onnx import operators
+                    shape = operators.shape_as_tensor(q)
+                    L = shape[2] # Symbolic scalar
+                    L_spatial = L - s
+                    curr_h = torch.sqrt(L_spatial.float()).to(torch.int64)
+                    curr_w = curr_h
+                else:
+                    L = q.shape[2]
+                    # Check cache
+                    if self.freqs_cis is not None and self.freqs_cis.shape[0] == L:
+                        return self.original_apply_rope_impl(q, k)
+                    
+                    L_spatial = L - s
+                    curr_h = int(math.sqrt(L_spatial))
+                    curr_w = curr_h
                 
                 # Compute new freqs
-                # We need to use the same logic as _setup_rope_freqs
-                # scale_pos handling
                 scale_pos = 1.0
                 if self.rope_interp and self.rope_pt_size is not None:
-                    # interpolate relative to pretrain size
-                    # rope_pt_size is (H_pt, W_pt)
-                    # We need to estimate scale. 
-                    # If we assume square:
-                    scale_pos = self.rope_pt_size[0] / curr_h
+                    if isinstance(curr_h, torch.Tensor):
+                        scale_pos = self.rope_pt_size[0] / curr_h.float()
+                    else:
+                        scale_pos = self.rope_pt_size[0] / curr_h
                 
-                # Recompute
                 freqs_cis = compute_axial_cis(
                     dim=self.head_dim,
                     end_x=curr_h,
@@ -285,18 +337,23 @@ def patch_vit_resolution(module):
                     scale_pos=scale_pos
                 ).to(q.device)
                 
-                # Handle CLS token if present (unlikely for SAM3 backbone but check)
+                # Handle CLS token if present
                 if self.cls_token:
-                    # If cls token is present, L includes it?
-                    # The logic in __init__ prepends 1 to freqs_cis.
-                    # But here q has L. If cls_token, L = HW + 1?
-                    # qkv in forward excludes cls token logic if s=1? 
-                    # ViTDet forward: if ndim=3, H=W=sqrt(L-s).
-                    pass
-                    
-                # We can't easily cache this on self.freqs_cis because it's a buffer 
-                # and changing its shape might cause issues if it expects fixed shape?
-                # But we can pass it to apply_rotary_enc explicitly.
+                    t = torch.zeros(
+                        self.head_dim // 2,
+                        dtype=torch.float32,
+                        device=freqs_cis.device,
+                    )
+                    # Check if real or complex
+                    if freqs_cis.shape[-1] == 2 and not freqs_cis.is_complex(): # Real [..., 2]
+                         # 1 + 0i -> [1, 0]
+                         t = torch.stack([torch.ones_like(t), torch.zeros_like(t)], dim=-1)
+                         cls_freqs_cis = t[None, :]
+                    else:
+                         # Complex
+                         cls_freqs_cis = torch.polar(torch.ones_like(t), t)[None, :]
+                         
+                    freqs_cis = torch.cat([cls_freqs_cis, freqs_cis], dim=0)
                 
                 from sam3.model.vitdet import apply_rotary_enc
                 return apply_rotary_enc(q, k, freqs_cis=freqs_cis)
@@ -312,6 +369,155 @@ def patch_vit_resolution(module):
             count += 1
             
     return count
+
+
+def patch_rope_complex_logic(model=None):
+    """
+    Patch apply_rotary_enc in sam3.model.vitdet to avoid aten::view_as_complex.
+    This function causes ONNX export failures. We replace it with explicit real arithmetic.
+    Also patches compute_axial_cis and converts existing buffers to real.
+    """
+    try:
+        import sam3.model.vitdet as vitdet_module
+    except ImportError:
+        print("  ⚠️  Could not import sam3.model.vitdet - skipping complex logic patch")
+        return 0
+    
+    # 1. Patch init_t_xy to handle devices properly with tensor inputs
+    if not hasattr(vitdet_module, 'original_init_t_xy'):
+        vitdet_module.original_init_t_xy = vitdet_module.init_t_xy
+        
+    def init_t_xy_trt(end_x, end_y, scale=1.0, offset=0):
+        device = None
+        if isinstance(end_x, torch.Tensor):
+            device = end_x.device
+        elif isinstance(end_y, torch.Tensor):
+            device = end_y.device
+            
+        t = torch.arange(end_x * end_y, dtype=torch.float32, device=device)
+        t_x = (t % end_x).float()
+        t_y = torch.div(t, end_x, rounding_mode="floor").float()
+        return t_x * scale + offset, t_y * scale + offset
+        
+    vitdet_module.init_t_xy = init_t_xy_trt
+
+    # 2. Patch compute_axial_cis to return real tensors and avoid aten::polar
+    if not hasattr(vitdet_module, 'original_compute_axial_cis'):
+        vitdet_module.original_compute_axial_cis = vitdet_module.compute_axial_cis
+        
+    def compute_axial_cis_trt(dim, end_x, end_y, theta=10000.0, scale_pos=1.0, offset=0):
+        # Re-implement to avoid torch.polar which is not supported in ONNX opset 18
+        # Calculate freqs
+        freqs_x = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
+        freqs_y = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
+        
+        # Ensure on correct device if end_x is tensor
+        device = None
+        if isinstance(end_x, torch.Tensor):
+             device = end_x.device
+        elif isinstance(end_y, torch.Tensor):
+             device = end_y.device
+             
+        if device is not None:
+             freqs_x = freqs_x.to(device)
+             freqs_y = freqs_y.to(device)
+
+        t_x, t_y = vitdet_module.init_t_xy(end_x, end_y, scale_pos, offset)
+        freqs_x = torch.outer(t_x, freqs_x)
+        freqs_y = torch.outer(t_y, freqs_y)
+        
+        # Avoid torch.polar
+        # freqs_cis_x = [cos(freqs_x), sin(freqs_x)] -> [L, dim/4, 2]
+        cx = torch.cos(freqs_x)
+        sx = torch.sin(freqs_x)
+        freqs_cis_x_real = torch.stack([cx, sx], dim=-1)
+        
+        cy = torch.cos(freqs_y)
+        sy = torch.sin(freqs_y)
+        freqs_cis_y_real = torch.stack([cy, sy], dim=-1)
+        
+        # Output was [L, dim/2] complex -> [L, dim/2, 2] real
+        # Concatenate along feature dim (dim=-2 in new shape)
+        return torch.cat([freqs_cis_x_real, freqs_cis_y_real], dim=-2)
+    
+    vitdet_module.compute_axial_cis = compute_axial_cis_trt
+    print("  ✓ sam3.model.vitdet.compute_axial_cis patched to return real tensors (no polar)")
+    
+    # 3. Patch apply_rotary_enc to handle real tensors
+    def apply_rotary_enc_trt(xq, xk, freqs_cis, repeat_freqs_k=False):
+        # freqs_cis is expected to be [..., 2] (real) or complex
+        if freqs_cis.is_complex():
+            freqs_cis = torch.view_as_real(freqs_cis)
+            
+        # Helper to reshape/broadcast
+        def reshape_freqs(freqs, target):
+            ndim = target.ndim
+            shape = [d if i >= ndim - 2 else 1 for i, d in enumerate(target.shape)]
+            return freqs.view(*shape)
+
+        # xq is real [..., C]
+        xq_reshaped = xq.float().reshape(*xq.shape[:-1], -1, 2)
+        xq_r = xq_reshaped[..., 0]
+        xq_i = xq_reshaped[..., 1]
+        
+        # freqs_cis is [..., 2]
+        # Broadcast to match xq_r
+        # Note: freqs_cis has extra last dim 2 (cos, sin). xq_r does not.
+        # We must split first.
+        freqs_cos = freqs_cis[..., 0]
+        freqs_sin = freqs_cis[..., 1]
+        
+        freqs_cos = reshape_freqs(freqs_cos, xq_r)
+        freqs_sin = reshape_freqs(freqs_sin, xq_r)
+        
+        xq_out_r = xq_r * freqs_cos - xq_i * freqs_sin
+        xq_out_i = xq_r * freqs_sin + xq_i * freqs_cos
+        xq_out = torch.stack([xq_out_r, xq_out_i], dim=-1).flatten(3)
+        
+        xk_out = None
+        if xk is not None and xk.numel() > 0:
+            xk_reshaped = xk.float().reshape(*xk.shape[:-1], -1, 2)
+            xk_r = xk_reshaped[..., 0]
+            xk_i = xk_reshaped[..., 1]
+            
+            if xk_r.shape != xq_r.shape:
+                 # Re-broadcast for xk
+                 # Access original split components again
+                 freqs_cos_k = freqs_cis[..., 0]
+                 freqs_sin_k = freqs_cis[..., 1]
+                 freqs_cos_k = reshape_freqs(freqs_cos_k, xk_r)
+                 freqs_sin_k = reshape_freqs(freqs_sin_k, xk_r)
+            else:
+                 freqs_cos_k = freqs_cos
+                 freqs_sin_k = freqs_sin
+            
+            xk_out_r = xk_r * freqs_cos_k - xk_i * freqs_sin_k
+            xk_out_i = xk_r * freqs_sin_k + xk_i * freqs_cos_k
+            xk_out = torch.stack([xk_out_r, xk_out_i], dim=-1).flatten(3)
+            
+        return xq_out.type_as(xq), (xk_out.type_as(xk) if xk_out is not None else xk)
+
+    vitdet_module.apply_rotary_enc = apply_rotary_enc_trt
+    print("  ✓ sam3.model.vitdet.apply_rotary_enc patched with TRT-friendly version")
+
+    # 3. Convert existing buffers in model
+    count = 0
+    if model is not None:
+        for module in model.modules():
+            if hasattr(module, 'freqs_cis') and module.freqs_cis is not None:
+                if module.freqs_cis.is_complex():
+                    new_freqs = torch.view_as_real(module.freqs_cis)
+                    # Remove existing buffer properly
+                    if 'freqs_cis' in module._buffers:
+                        del module._buffers['freqs_cis']
+                    elif hasattr(module, 'freqs_cis'):
+                        delattr(module, 'freqs_cis')
+                        
+                    module.register_buffer('freqs_cis', new_freqs)
+                    count += 1
+        print(f"  ✓ Converted {count} existing freqs_cis buffers to real")
+    
+    return 1
 
 
 # ============================================================================
@@ -344,13 +550,23 @@ if hasattr(tracker, 'sam_mask_decoder'):
     attention_count = patch_attention_fixed(tracker.sam_mask_decoder)
     print(f"✅ Patched {attention_count} Attention modules\n")
 
-print("[4/4] Patching ViT Resolution (Dynamic RoPE)")
+print("[4/5] Patching RoPE Complex Logic (TRT Compatibility)")
+print("-" * 70)
+patch_rope_complex_logic(sam3_model)
+print("✅ Patched RoPE logic\n")
+
+print("[5/5] Patching ViT Resolution (Dynamic RoPE)")
 print("-" * 70)
 if hasattr(sam3_model, 'detector') and hasattr(sam3_model.detector, 'backbone'):
     vit_count = patch_vit_resolution(sam3_model.detector.backbone.vision_backbone)
     print(f"✅ Patched {vit_count} ViT Attention modules\n")
+    
+    print("[5/6] Replacing nn.LayerNorm with ManualLayerNorm in ViT")
+    print("-" * 70)
+    ln_count = replace_layernorm_recursive(sam3_model.detector.backbone.vision_backbone)
+    print(f"✅ Replaced {ln_count} nn.LayerNorm instances\n")
 
-print("="*70 + "\n")
+    print("="*70 + "\n")
 
 
 # ============================================================================
@@ -358,7 +574,8 @@ print("="*70 + "\n")
 # ============================================================================
 
 def build_trt_engine(onnx_path: str, engine_path: str, input_profiles: Dict, 
-                     workspace_gb: int = 8, fp16: bool = True):
+                     workspace_gb: int = 8, fp16: bool = True, tf32: bool = True,
+                     strict_type_constraints: bool = False):
     """Build TensorRT engine from ONNX."""
     TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(TRT_LOGGER)
@@ -373,8 +590,15 @@ def build_trt_engine(onnx_path: str, engine_path: str, input_profiles: Dict,
     
     config = builder.create_builder_config()
     config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, workspace_gb * (1 << 30))
+    
     if fp16:
         config.set_flag(trt.BuilderFlag.FP16)
+    
+    if not tf32:
+        config.clear_flag(trt.BuilderFlag.TF32)
+        
+    if strict_type_constraints:
+        config.set_flag(trt.BuilderFlag.OBEY_PRECISION_CONSTRAINTS)
     
     profile = builder.create_optimization_profile()
     for input_name, shapes in input_profiles.items():
@@ -613,8 +837,10 @@ def build_detector_backbone_trt():
     # Input: Image [B, 3, H, W]
     # Standard SAM3 video size is 1024x1024.
     # Use smaller size for export to avoid OOM.
-    # 384x384 is a common ViT resolution and smaller than 512.
-    B, C, H, W = 1, 3, 384, 384
+    # 504x504 is 14*36 (divisible by patch size 14). 
+    # This ensures no padding logic is traced, which is cleaner for TRT.
+    # We will use 1008x1008 for runtime (also divisible by 14).
+    B, C, H, W = 1, 3, 504, 504
     image = torch.randn(B, C, H, W, device='cuda')
     
     print("  Running test forward pass (this triggers lazy init if any)...")
@@ -655,8 +881,8 @@ def build_detector_backbone_trt():
                              # Outputs also dynamic (based on input size)
                              **{n: {0: 'batch'} for n in output_names} 
                          },
-                         opset_version=18, # Bump to 18 as requested
-                         do_constant_folding=False, # DISABLE constant folding to save memory
+                         opset_version=16, # Try 16 to avoid BF16 inference on SM75
+                         do_constant_folding=True, # Enable constant folding to clean up graph
                          verbose=False)
         print("  ✓ ONNX export successful")
         
@@ -669,18 +895,21 @@ def build_detector_backbone_trt():
     engine_path = f"{OUTPUT_DIR}/detector_backbone.trt"
     
     # Profiles
-    # Min: 224 (standard ViT min), Opt: 1024, Max: 1536 (just in case)
-    # ViT usually works on patch boundaries (e.g. 16).
+    # Min: 504, Opt: 1008, Max: 1008
+    # We stick to 1008 (14*72) to ensure perfect patch alignment and avoid dynamic padding.
     profiles = {
         'image': [
-            (1, 3, 512, 512), 
-            (1, 3, 1024, 1024), 
-            (1, 3, 1536, 1536)
+            (1, 3, 1008, 1008), 
+            (1, 3, 1008, 1008), 
+            (1, 3, 1008, 1008)
         ]
     }
     
     try:
-        build_trt_engine(onnx_path, engine_path, profiles, workspace_gb=16) # Give it plenty of workspace
+        # Reduce workspace to 12GB to be safe
+        # Disable FP16 and TF32, and enable strict constraints to avoid BF16 error on SM75
+        build_trt_engine(onnx_path, engine_path, profiles, workspace_gb=12, 
+                        fp16=False, tf32=False, strict_type_constraints=True) 
         print(f"  ✅ Done\n")
     except Exception as e:
         print(f"  ❌ TRT Build Failed: {e}")

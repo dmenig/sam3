@@ -32,7 +32,13 @@ from .model_misc import LayerScale
 def init_t_xy(
     end_x: int, end_y: int, scale: float = 1.0, offset: int = 0
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    t = torch.arange(end_x * end_y, dtype=torch.float32)
+    device = None
+    if isinstance(end_x, torch.Tensor):
+        device = end_x.device
+    elif isinstance(end_y, torch.Tensor):
+        device = end_y.device
+        
+    t = torch.arange(end_x * end_y, dtype=torch.float32, device=device)
     t_x = (t % end_x).float()
     t_y = torch.div(t, end_x, rounding_mode="floor").float()
     return t_x * scale + offset, t_y * scale + offset
@@ -49,12 +55,33 @@ def compute_axial_cis(
     freqs_x = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
     freqs_y = 1.0 / (theta ** (torch.arange(0, dim, 4)[: (dim // 4)].float() / dim))
 
+    # Ensure on correct device if end_x/y is tensor
+    device = None
+    if isinstance(end_x, torch.Tensor):
+        device = end_x.device
+    elif isinstance(end_y, torch.Tensor):
+        device = end_y.device
+            
+    if device is not None:
+        freqs_x = freqs_x.to(device)
+        freqs_y = freqs_y.to(device)
+
     t_x, t_y = init_t_xy(end_x, end_y, scale_pos, offset)
     freqs_x = torch.outer(t_x, freqs_x)
     freqs_y = torch.outer(t_y, freqs_y)
-    freqs_cis_x = torch.polar(torch.ones_like(freqs_x), freqs_x)
-    freqs_cis_y = torch.polar(torch.ones_like(freqs_y), freqs_y)
-    return torch.cat([freqs_cis_x, freqs_cis_y], dim=-1)
+    
+    # Avoid torch.polar which causes ONNX export issues with view_as_complex
+    cx = torch.cos(freqs_x)
+    sx = torch.sin(freqs_x)
+    freqs_cis_x_real = torch.stack([cx, sx], dim=-1)
+    
+    cy = torch.cos(freqs_y)
+    sy = torch.sin(freqs_y)
+    freqs_cis_y_real = torch.stack([cy, sy], dim=-1)
+    
+    # Output was [L, dim/2] complex -> [L, dim/2, 2] real
+    # Concatenate along feature dim (dim=-2 in new shape)
+    return torch.cat([freqs_cis_x_real, freqs_cis_y_real], dim=-2)
 
 
 def reshape_for_broadcast(freqs_cis: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -71,23 +98,53 @@ def apply_rotary_enc(
     freqs_cis: torch.Tensor,
     repeat_freqs_k: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
-    xk_ = (
-        torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
-        if xk.shape[-2] != 0
-        else None
-    )
-    freqs_cis = reshape_for_broadcast(freqs_cis, xq_)
-    xq_out = torch.view_as_real(xq_ * freqs_cis).flatten(3)
-    if xk_ is None:
-        # no keys to rotate, due to dropout
-        return xq_out.type_as(xq).to(xq.device), xk
-    # repeat freqs along seq_len dim to match k seq_len
-    if repeat_freqs_k:
-        r = xk_.shape[-2] // xq_.shape[-2]
-        freqs_cis = freqs_cis.repeat(*([1] * (freqs_cis.ndim - 2)), r, 1)
-    xk_out = torch.view_as_real(xk_ * freqs_cis).flatten(3)
-    return xq_out.type_as(xq).to(xq.device), xk_out.type_as(xk).to(xk.device)
+    # freqs_cis is expected to be [..., 2] (real) or complex
+    if freqs_cis.is_complex():
+        freqs_cis = torch.view_as_real(freqs_cis)
+        
+    # Helper to reshape/broadcast
+    def reshape_freqs(freqs, target):
+        ndim = target.ndim
+        shape = [d if i >= ndim - 2 else 1 for i, d in enumerate(target.shape)]
+        return freqs.view(*shape)
+
+    # xq is real [..., C]
+    xq_reshaped = xq.float().reshape(*xq.shape[:-1], -1, 2)
+    xq_r = xq_reshaped[..., 0]
+    xq_i = xq_reshaped[..., 1]
+    
+    # freqs_cis is [..., 2]
+    freqs_cos = freqs_cis[..., 0]
+    freqs_sin = freqs_cis[..., 1]
+    
+    freqs_cos = reshape_freqs(freqs_cos, xq_r)
+    freqs_sin = reshape_freqs(freqs_sin, xq_r)
+    
+    xq_out_r = xq_r * freqs_cos - xq_i * freqs_sin
+    xq_out_i = xq_r * freqs_sin + xq_i * freqs_cos
+    xq_out = torch.stack([xq_out_r, xq_out_i], dim=-1).flatten(3)
+    
+    xk_out = None
+    if xk is not None and xk.numel() > 0:
+        xk_reshaped = xk.float().reshape(*xk.shape[:-1], -1, 2)
+        xk_r = xk_reshaped[..., 0]
+        xk_i = xk_reshaped[..., 1]
+        
+        if xk_r.shape != xq_r.shape:
+            # Re-broadcast for xk
+            freqs_cos_k = freqs_cis[..., 0]
+            freqs_sin_k = freqs_cis[..., 1]
+            freqs_cos_k = reshape_freqs(freqs_cos_k, xk_r)
+            freqs_sin_k = reshape_freqs(freqs_sin_k, xk_r)
+        else:
+            freqs_cos_k = freqs_cos
+            freqs_sin_k = freqs_sin
+        
+        xk_out_r = xk_r * freqs_cos_k - xk_i * freqs_sin_k
+        xk_out_i = xk_r * freqs_sin_k + xk_i * freqs_cos_k
+        xk_out = torch.stack([xk_out_r, xk_out_i], dim=-1).flatten(3)
+        
+    return xq_out.type_as(xq).to(xq.device), (xk_out.type_as(xk).to(xk.device) if xk_out is not None else xk)
 
 
 def window_partition(x: Tensor, window_size: int) -> Tuple[Tensor, Tuple[int, int]]:
@@ -451,7 +508,15 @@ class Attention(nn.Module):
                 dtype=torch.float32,
                 device=freqs_cis.device,
             )
-            cls_freqs_cis = torch.polar(torch.ones_like(t), t)[None, :]
+            # Check if real or complex (handle both for compatibility)
+            if freqs_cis.shape[-1] == 2 and not freqs_cis.is_complex(): # Real [..., 2]
+                # 1 + 0i -> [1, 0]
+                t = torch.stack([torch.ones_like(t), torch.zeros_like(t)], dim=-1)
+                cls_freqs_cis = t[None, :]
+            else:
+                # Complex (legacy)
+                cls_freqs_cis = torch.polar(torch.ones_like(t), t)[None, :]
+                
             freqs_cis = torch.cat([cls_freqs_cis, freqs_cis], dim=0)
 
         self.register_buffer("freqs_cis", freqs_cis)
@@ -499,7 +564,12 @@ class Attention(nn.Module):
             q = q.reshape(B, self.num_heads, H * W, -1)
             k = k.reshape(B, self.num_heads, H * W, -1)
 
-        x = F.scaled_dot_product_attention(q, k, v)
+        # x = F.scaled_dot_product_attention(q, k, v)
+        # Manual attention to avoid SDPA Opset 18 issues with BF16 on Turing
+        q = q * self.scale
+        attn = q @ k.transpose(-2, -1)
+        attn = attn.softmax(dim=-1)
+        x = attn @ v
 
         if ndim == 4:
             x = (

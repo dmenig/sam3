@@ -775,6 +775,13 @@ def build_sam3_video_model(
         if "model" in ckpt and isinstance(ckpt["model"], dict):
             ckpt = ckpt["model"]
 
+        # FIX: Convert complex RoPE frequencies to real for TRT compatibility
+        for k, v in ckpt.items():
+            if k.endswith("freqs_cis") and v.is_complex():
+                 # Convert complex [..., D/2] to real [..., D/2, 2]
+                 ckpt[k] = torch.view_as_real(v)
+                 # print(f"  Converted checkpoint key {k} to real: {ckpt[k].shape}")
+
         missing_keys, unexpected_keys = model.load_state_dict(
             ckpt, strict=strict_state_dict_loading
         )
