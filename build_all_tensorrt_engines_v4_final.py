@@ -2,11 +2,12 @@
 Build TensorRT engines for ALL SAM3 components - V4 FINAL.
 
 This version fixes ALL TensorRT compatibility issues:
-1. Replaces LayerNorm2d with GroupNorm
-2. Replaces CXBlock (ConvNeXt) with TensorRT-compatible version
+1. Replaces LayerNorm2d with TensorRT-friendly Permute+LayerNorm
+2. Replaces CXBlock with Permute+LayerNorm+Linear pattern (standard ViT style)
 3. Fixes manual attention to handle downsample_rate correctly
 4. Disables antialias interpolation
 5. Supports dynamic shapes
+6. Moves interpolation outside of ONNX graph to fix Myelin crash
 
 ALL modules MUST work with TensorRT - no compromises.
 """
@@ -39,51 +40,68 @@ print(f"TensorRT: {trt.__version__}, PyTorch: {torch.__version__}, CUDA: {torch.
 # TensorRT-Compatible Replacements
 # ============================================================================
 
-class TensorRTGroupNorm(nn.Module):
-    """GroupNorm with num_groups=1 (equivalent to LayerNorm over channels)."""
+class TensorRTLayerNorm(nn.Module):
+    """
+    LayerNorm compatible with TensorRT.
+    Replaces LayerNorm2d (over channels) with Permute + nn.LayerNorm + Permute.
+    TensorRT prefers standard nn.LayerNorm (Last dimension) over GroupNorm(1).
+    """
     def __init__(self, num_channels: int, eps: float = 1e-6):
         super().__init__()
-        self.norm = nn.GroupNorm(num_groups=1, num_channels=num_channels, eps=eps, affine=True)
+        self.norm = nn.LayerNorm(num_channels, eps=eps)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.norm(x)
+        # x: (N, C, H, W)
+        x = x.permute(0, 2, 3, 1) # (N, H, W, C)
+        x = self.norm(x)
+        x = x.permute(0, 3, 1, 2) # (N, C, H, W)
+        return x
 
 
 class TensorRTCompatibleCXBlock(nn.Module):
     """
-    Simplified ConvNeXt block that TensorRT can compile.
-    Replaces the complex permutation pattern with simpler operations.
+    ConvNeXt block optimized for TensorRT.
+    Uses Conv2d instead of Linear to stay in NCHW layout as much as possible.
+    Uses TensorRTLayerNorm (Permute+LayerNorm) for normalization.
     """
     def __init__(self, dim, kernel_size=7, padding=3, layer_scale_init_value=1e-6, use_dwconv=True):
         super().__init__()
-        # Depthwise conv
+        # Depthwise conv (NCHW)
         self.dwconv = nn.Conv2d(dim, dim, kernel_size=kernel_size, padding=padding, 
                                 groups=dim if use_dwconv else 1)
-        # Use GroupNorm instead of LayerNorm2d
-        self.norm = nn.GroupNorm(num_groups=1, num_channels=dim, eps=1e-6)
-        # Use 1x1 convs instead of Linear to avoid permutation
+        # LayerNorm (NCHW -> NHWC -> LN -> NCHW)
+        self.norm = TensorRTLayerNorm(dim, eps=1e-6)
+        # Pointwise 1 (Conv2d 1x1)
         self.pwconv1 = nn.Conv2d(dim, 4 * dim, kernel_size=1)
         self.act = nn.GELU()
+        # Pointwise 2 (Conv2d 1x1)
         self.pwconv2 = nn.Conv2d(4 * dim, dim, kernel_size=1)
-        # Layer scale
+        # Layer scale (NCHW compatible)
         self.gamma = nn.Parameter(layer_scale_init_value * torch.ones((dim, 1, 1)), 
                                    requires_grad=True) if layer_scale_init_value > 0 else None
+        self.drop_path = nn.Identity()
     
     def forward(self, x):
         input = x
         x = self.dwconv(x)
+        
+        # Norm (handles permutations internally)
         x = self.norm(x)
+        
+        # Conv2d (NCHW)
         x = self.pwconv1(x)
         x = self.act(x)
         x = self.pwconv2(x)
+        
         if self.gamma is not None:
             x = self.gamma * x
+            
         x = input + x
         return x
 
 
 def replace_layernorm2d_recursive(module, parent_name=""):
-    """Replace LayerNorm2d with GroupNorm."""
+    """Replace LayerNorm2d with TensorRTLayerNorm (Permute+LayerNorm)."""
     count = 0
     for name, child in list(module.named_children()):
         full_name = f"{parent_name}.{name}" if parent_name else name
@@ -92,13 +110,13 @@ def replace_layernorm2d_recursive(module, parent_name=""):
             num_channels = child.weight.shape[0]
             eps = child.eps if hasattr(child, 'eps') else 1e-6
             
-            new_norm = TensorRTGroupNorm(num_channels, eps)
+            new_norm = TensorRTLayerNorm(num_channels, eps)
             with torch.no_grad():
                 new_norm.norm.weight.copy_(child.weight)
                 new_norm.norm.bias.copy_(child.bias)
             
             setattr(module, name, new_norm)
-            print(f"  ✓ {full_name}: LayerNorm2d → GroupNorm")
+            print(f"  ✓ {full_name}: LayerNorm2d → TensorRTLayerNorm")
             count += 1
         else:
             count += replace_layernorm2d_recursive(child, full_name)
@@ -107,7 +125,7 @@ def replace_layernorm2d_recursive(module, parent_name=""):
 
 
 def replace_cxblock_recursive(module, parent_name=""):
-    """Replace CXBlock with TensorRT-compatible version."""
+    """Replace CXBlock with TensorRTCompatibleCXBlock."""
     count = 0
     for name, child in list(module.named_children()):
         full_name = f"{parent_name}.{name}" if parent_name else name
@@ -129,18 +147,25 @@ def replace_cxblock_recursive(module, parent_name=""):
                 
                 # Norm weights
                 if isinstance(child.norm, LayerNorm2d):
-                    new_block.norm.weight.copy_(child.norm.weight)
-                    new_block.norm.bias.copy_(child.norm.bias)
+                    new_block.norm.norm.weight.copy_(child.norm.weight)
+                    new_block.norm.norm.bias.copy_(child.norm.bias)
                 
-                # Convert Linear weights to Conv2d (Linear: [out, in], Conv2d: [out, in, 1, 1])
-                new_block.pwconv1.weight.copy_(child.pwconv1.weight.unsqueeze(-1).unsqueeze(-1))
-                new_block.pwconv1.bias.copy_(child.pwconv1.bias)
-                new_block.pwconv2.weight.copy_(child.pwconv2.weight.unsqueeze(-1).unsqueeze(-1))
-                new_block.pwconv2.bias.copy_(child.pwconv2.bias)
+                # Linear weights (Copy to Conv2d)
+                if isinstance(child.pwconv1, nn.Linear):
+                    new_block.pwconv1.weight.copy_(child.pwconv1.weight.unsqueeze(-1).unsqueeze(-1))
+                    new_block.pwconv1.bias.copy_(child.pwconv1.bias)
+                    new_block.pwconv2.weight.copy_(child.pwconv2.weight.unsqueeze(-1).unsqueeze(-1))
+                    new_block.pwconv2.bias.copy_(child.pwconv2.bias)
+                else:
+                    # Fallback
+                    new_block.pwconv1.weight.copy_(child.pwconv1.weight)
+                    new_block.pwconv1.bias.copy_(child.pwconv1.bias)
+                    new_block.pwconv2.weight.copy_(child.pwconv2.weight)
+                    new_block.pwconv2.bias.copy_(child.pwconv2.bias)
                 
                 # Gamma
                 if child.gamma is not None and new_block.gamma is not None:
-                    new_block.gamma.copy_(child.gamma.unsqueeze(-1).unsqueeze(-1))
+                    new_block.gamma.copy_(child.gamma.reshape(-1, 1, 1))
             
             setattr(module, name, new_block)
             print(f"  ✓ {full_name}: CXBlock → TensorRTCompatibleCXBlock")
@@ -217,7 +242,7 @@ print("-" * 70)
 cxblock_count = replace_cxblock_recursive(sam3_model)
 print(f"✅ Replaced {cxblock_count} CXBlock instances\n")
 
-print("[2/3] Replacing LayerNorm2d with GroupNorm")
+print("[2/3] Replacing LayerNorm2d with TensorRTLayerNorm")
 print("-" * 70)
 layernorm_count = replace_layernorm2d_recursive(sam3_model)
 print(f"✅ Replaced {layernorm_count} LayerNorm2d instances\n")
@@ -279,15 +304,11 @@ def build_memory_encoder_trt():
     print("[1/5] Memory Encoder")
     print("-" * 70)
     
-    # Patch interpolation
+    # DISABLE Internal Interpolation
+    # We handle interpolation in the runtime wrapper (tensorrt_all_modules_wrapper.py)
+    # This removes the Resize op from the ONNX graph which causes Myelin crashes
     if hasattr(tracker.maskmem_backbone, 'mask_downsampler'):
-        def patched_forward(x):
-            ds = tracker.maskmem_backbone.mask_downsampler
-            if ds.interpol_size and ds.interpol_size != list(x.shape[-2:]):
-                x = F.interpolate(x.float(), size=ds.interpol_size, 
-                                align_corners=False, mode="bilinear", antialias=False)
-            return ds.encoder(x)
-        tracker.maskmem_backbone.mask_downsampler.forward = patched_forward
+        tracker.maskmem_backbone.mask_downsampler.interpol_size = None
     
     class Wrapper(nn.Module):
         def __init__(self, backbone):
@@ -296,18 +317,25 @@ def build_memory_encoder_trt():
         def forward(self, pix_feat, masks):
             result = self.backbone(pix_feat=pix_feat, masks=masks, skip_mask_sigmoid=False)
             return result['vision_features'] if isinstance(result, dict) else result
+            # return pix_feat # Identity test
     
     wrapper = Wrapper(tracker.maskmem_backbone).eval().cuda()
     
+    # Use shapes that match the expected upsampled input
+    # pix_feat: 72x72. masks: must be 72*16 = 1152
     B, C, H, W = 1, 256, 72, 72
     pix_feat = torch.randn(B, C, H, W, device='cuda')
-    masks = torch.randn(B, 1, 288, 288, device='cuda')
+    masks = torch.randn(B, 1, 1152, 1152, device='cuda') # Pre-interpolated size
     
     with torch.no_grad():
         out = wrapper(pix_feat, masks)
     print(f"  ✓ Test passed: {out.shape}")
     
+    # CLEANUP
     onnx_path = f"{OUTPUT_DIR}/memory_encoder_v4.onnx"
+    if os.path.exists(onnx_path): os.remove(onnx_path)
+    if os.path.exists(onnx_path + ".data"): os.remove(onnx_path + ".data")
+    
     torch.onnx.export(wrapper, (pix_feat, masks), onnx_path,
                      input_names=['pix_feat', 'masks'], output_names=['vision_features'],
                      dynamic_axes={'pix_feat': {0:'batch', 2:'h', 3:'w'}, 
@@ -316,9 +344,10 @@ def build_memory_encoder_trt():
                      opset_version=20, do_constant_folding=True, verbose=False)
     
     engine_path = f"{OUTPUT_DIR}/memory_encoder_v4.trt"
+    # Input profiles must match the relationship masks = pix_feat * 16
     build_trt_engine(onnx_path, engine_path, {
         'pix_feat': [(B,C,36,36), (B,C,72,72), (B,C,144,144)],
-        'masks': [(B,1,144,144), (B,1,288,288), (B,1,576,576)]
+        'masks': [(B,1,576,576), (B,1,1152,1152), (B,1,2304,2304)]
     })
     print(f"  ✅ Done\n")
     return engine_path
@@ -391,7 +420,11 @@ def build_mask_decoder_trt():
         masks, iou = wrapper(img_emb, img_pe, sparse_emb, dense_emb)
     print(f"  ✓ Test passed: {masks.shape}, {iou.shape}")
     
+    # CLEANUP: Remove old files to prevent data leakage
     onnx_path = f"{OUTPUT_DIR}/mask_decoder_v4.onnx"
+    if os.path.exists(onnx_path): os.remove(onnx_path)
+    if os.path.exists(onnx_path + ".data"): os.remove(onnx_path + ".data")
+    
     torch.onnx.export(wrapper, (img_emb, img_pe, sparse_emb, dense_emb), onnx_path,
                      input_names=['img_emb', 'img_pe', 'sparse_emb', 'dense_emb'],
                      output_names=['masks', 'iou'],
@@ -473,4 +506,3 @@ if __name__ == "__main__":
     success = sum(1 for p in results.values() if p and os.path.exists(p))
     print(f"\n{'🎉 ALL ENGINES BUILT!' if success == 4 else f'⚠️  {success}/4 modules working'}")
     print("="*70)
-

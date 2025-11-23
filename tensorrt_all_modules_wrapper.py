@@ -115,13 +115,24 @@ class TensorRTTransformerEncoder(TensorRTEngine):
 # 2. Memory Encoder
 # ============================================================================
 
+from sam3.model.position_encoding import PositionEmbeddingSine
+
 class TensorRTMemoryEncoder(TensorRTEngine):
     """TensorRT wrapper for SAM3 Memory Encoder (maskmem_backbone)"""
     
     def __init__(self, engine_path: str = None):
         if engine_path is None:
-            engine_path = "/workspace/sam3/tensorrt_optimized/memory_encoder.trt"
+            engine_path = "/workspace/sam3/tensorrt_optimized/memory_encoder_v4.trt"
         super().__init__(engine_path, "Memory Encoder")
+        
+        # Re-create position encoding (same as in Sam3TrackerBase)
+        self.position_encoding = PositionEmbeddingSine(
+            num_pos_feats=64,
+            normalize=True,
+            scale=None,
+            temperature=10000,
+            precompute_resolution=1008,
+        ).cuda()
     
     def __call__(self, pix_feat, masks, skip_mask_sigmoid=False):
         """
@@ -133,10 +144,25 @@ class TensorRTMemoryEncoder(TensorRTEngine):
             skip_mask_sigmoid: ignored (handled in preprocessing)
         
         Returns:
-            output: [B, C_out, H, W] - encoded memory features
+            dict: {"vision_features": output, "vision_pos_enc": [pos]}
         """
         # Ensure float32 and contiguous
         pix_feat = pix_feat.float().contiguous()
+        
+        # Interpolate masks if needed (to match TensorRT engine expectation)
+        # The engine expects masks to be 16x larger than pix_feat
+        expected_h = pix_feat.shape[-2] * 16
+        expected_w = pix_feat.shape[-1] * 16
+        
+        if masks.shape[-2] != expected_h or masks.shape[-1] != expected_w:
+             masks = torch.nn.functional.interpolate(
+                 masks.float(), 
+                 size=(expected_h, expected_w), 
+                 mode='bilinear', 
+                 align_corners=False, 
+                 antialias=False
+             )
+        
         masks = masks.float().contiguous()
         
         # Set input shapes
@@ -158,7 +184,10 @@ class TensorRTMemoryEncoder(TensorRTEngine):
         # Execute
         self.execute()
         
-        return output
+        # Compute positional encoding on the output
+        pos = self.position_encoding(output).to(output.dtype)
+        
+        return {"vision_features": output, "vision_pos_enc": [pos]}
     
     def forward(self, pix_feat, masks, skip_mask_sigmoid=False):
         """Forward pass compatible with nn.Module"""
@@ -174,7 +203,7 @@ class TensorRTPromptEncoder(TensorRTEngine):
     
     def __init__(self, engine_path: str = None):
         if engine_path is None:
-            engine_path = "/workspace/sam3/tensorrt_optimized/prompt_encoder.trt"
+            engine_path = "/workspace/sam3/tensorrt_optimized/prompt_encoder_v4.trt"
         super().__init__(engine_path, "Prompt Encoder")
     
     def __call__(self, points=None, boxes=None, masks=None):
@@ -239,7 +268,7 @@ class TensorRTMaskDecoder(TensorRTEngine):
     
     def __init__(self, engine_path: str = None):
         if engine_path is None:
-            engine_path = "/workspace/sam3/tensorrt_optimized/mask_decoder.trt"
+            engine_path = "/workspace/sam3/tensorrt_optimized/mask_decoder_v4.trt"
         super().__init__(engine_path, "Mask Decoder")
     
     def __call__(

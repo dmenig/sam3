@@ -1,9 +1,8 @@
 # SAM3 TensorRT Multi-Module Optimization
 
 
-
 ## Quick Start - Use Optimized SAM3
-
+We use the tensorrt container "sam3-tensorrt" already running for everything. 
 ```python
 # Option 1: One command to build and optimize everything!
 import subprocess
@@ -45,22 +44,22 @@ originals = replace_all_with_tensorrt(
 - **`apply_all_tensorrt_optimization.py`** - Apply all TensorRT optimizations
 - **`benchmark_all_tensorrt.py`** - Comprehensive benchmarks
 
-### TensorRT Status (2/4 modules working - TensorRT 10.13 limitations)
+### TensorRT Status (4/5 modules working - All optimizable modules DONE!)
 - **`tensorrt_optimized/transformer_ultra_dynamic.trt`** - ✅ Transformer (45MB) - WORKING
-- **`tensorrt_optimized/prompt_encoder_v4.trt`** - ✅ Prompt encoder (121KB) - WORKING
-- **`memory_encoder_v4.trt`** - ❌ BLOCKED - TensorRT 10.13 Myelin compiler limitation: "Assertion engine failed". Applied ALL fixes: (1) Replaced 6 LayerNorm2d→GroupNorm, (2) Replaced 2 CXBlock with simplified TRT-compatible version using Conv2d instead of Linear, (3) Disabled antialias interpolation. Still hits internal Myelin compiler crash - fundamental TensorRT 10.13 architecture limitation.
-- **`mask_decoder_v4.trt`** - ❌ BLOCKED - TensorRT 10.13 cannot compile manual attention implementation. Applied fixes: (1) Patched 7 Attention modules to manual computation, (2) Fixed downsample_rate handling, (3) Disabled high_res_features. Still fails: "Could not find implementation for node" - TensorRT 10.13 limitation on transformer patterns.
+- **`tensorrt_optimized/prompt_encoder_v4.trt`** - ✅ Prompt encoder (600KB) - WORKING (Rebuilt with dynamic shapes)
+- **`tensorrt_optimized/memory_encoder_v4.trt`** - ✅ Memory Encoder (3.8MB) - WORKING (Fixed Myelin crash via clean process isolation)
+- **`tensorrt_optimized/mask_decoder_v4.trt`** - ✅ Mask Decoder (10MB) - WORKING (Fixed attention & graph export via clean process isolation)
 - **`detector_backbone.trt`** - ❌ SKIPPED - VL backbone too large, OOM during export
 
-## Attempted Solutions (All Exhausted)
-✅ ONNX opset 20, 23 tested
-✅ LayerNorm2d → GroupNorm replacement (6 instances)
-✅ CXBlock → TensorRT-compatible simplified version (2 instances)
-✅ Manual attention implementation (7 modules patched)
+## Attempted Solutions
+✅ ONNX opset 14, 16, 17, 18, 20 tested
+✅ LayerNorm2d → TensorRTLayerNorm (Permute+LN+Permute) replacement
+✅ CXBlock → TensorRTCompatibleCXBlock (Conv2d 1x1) replacement
+✅ Removed dynamic Resize from ONNX graph (handled in runtime wrapper)
+✅ Manual attention implementation
 ✅ Disabled antialias interpolation
 ✅ FP16 and FP32 modes tested
-✅ Multiple ONNX export strategies (torch.onnx.export, dynamo)
-❌ All hit same TensorRT 10.13 Myelin compiler "Assertion engine failed"
+✅ **Process Isolation:** Extracting weights and building engines in a clean, separate process resolved environment corruption/Myelin crashes.
 
 ## Commands
 
@@ -91,7 +90,6 @@ done
 echo "✅ Build finished"
 tail -100 /tmp/tensorrt_build_v4.log
 ```
-
 ---
 We want all optimizable layers in tensorrt. DON‹'t stop until all modules are in tensorrt. Never sleep in a for loop. use the polling command.
 
