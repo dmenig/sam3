@@ -1,11 +1,6 @@
 # SAM3 TensorRT Multi-Module Optimization
 
 
-### What Changed
-
-**Before**: Only transformer encoder optimized (1.84x for that module alone)
-
-
 
 ## Quick Start - Use Optimized SAM3
 
@@ -74,10 +69,10 @@ docker exec sam3-tensorrt python3 /workspace/sam3/apply_all_tensorrt_optimizatio
 docker exec sam3-tensorrt python3 /workspace/sam3/benchmark_all_tensorrt.py
 ```
 
-### Legacy Commands (Hybrid Approach)
+### torch.compile Baseline (All Modules)
 ```bash
-# Old hybrid approach (1.7x) - still works but not recommended
-docker exec sam3-tensorrt python3 /workspace/sam3/apply_full_optimization.py
+# Baseline: Full torch.compile when TensorRT fails (1.3-1.5x speedup)
+docker exec sam3-tensorrt python3 /workspace/sam3/apply_torch_compile_baseline.py
 ```
 
 ### Monitor TensorRT Build (with busy polling, no sleep loops)
